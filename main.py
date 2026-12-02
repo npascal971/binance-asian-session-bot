@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""VWAP mensuel or H1 — v6.5 autonome DEMO, diagnostics H4/H1 sur quatre marchés.
+"""VWAP mensuel or H1 — v6.5.1 autonome DEMO, diagnostics H4/H1 sur quatre marchés.
 Règles v6.4 conservées ; aucune promesse de rendement. Compte practice uniquement.
 SNAPSHOT_FILE : décisions, historique OANDA, prix, ordres et mesures périodiques.
 JOURNAL_FILE : clôtures avec lien vers leur décision. Chemins existants conservés.
@@ -36,7 +36,7 @@ def _env_bool(name, default):
     return default if value is None else value.strip().lower() in ('1', 'true', 'yes', 'oui', 'on')
 
 
-VERSION = 'vwap-v6.5-diagnostic-demo'
+VERSION = 'vwap-v6.5.1-diagnostic-demo'
 CODE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 _DECISION_CONTEXT = {}
 _HISTORY_LAST = {}
@@ -1085,6 +1085,21 @@ def open_pattern(pair, side, sl, candle):
                          'AWAITING_RECONCILIATION' if STATE.get('pending') else ('FILLED' if result.get('orderFillTransaction') else 'BROKER_REFUSED'), client_id=cid)
 
 
+def hour_already_processed(done, now=None):
+    """Une bougie H1 ouverte à H-1 est la plus récente terminée à l'heure H.
+    Tester l'état avant le GET évite de relire 1000 bougies sans nouvelle décision.
+    Cette optimisation ne s'applique jamais à un signal encore en attente d'entrée.
+    """
+    if not done:
+        return False
+    current = pd.Timestamp(utcnow() if now is None else now)
+    stamp = pd.Timestamp(done)
+    if current.tzinfo is None or stamp.tzinfo is None:
+        raise ValueError('Horodatage de bougie sans fuseau')
+    latest_closed_open = current.tz_convert('UTC').floor('h') - pd.Timedelta(hours=1)
+    return stamp >= latest_closed_open
+
+
 def scan_pattern_pairs():
     """Décision sur H1 clôturée ; exécution démo autorisée par EXECUTE_TRADES.
     Les bougies consommées persistent. Panne réseau : réessai sous une minute.
@@ -1100,6 +1115,12 @@ def scan_pattern_pairs():
             continue
         _PATTERN_NEXT[pair] = tick + 60
         try:
+            done = STATE.get('pattern_done', {}).get(pair)
+            now = pd.Timestamp(utcnow())
+            if hour_already_processed(done, now):
+                seconds = max(1., (now.floor('h') + pd.Timedelta(hours=1, seconds=2) - now).total_seconds())
+                _PATTERN_NEXT[pair] = time.monotonic() + seconds
+                continue
             df = get_candles(pair, retries=0)
             if len(df) < 240:
                 logger.warning('[PATTERN_INDISPONIBLE] pair=%s historique=%s bougies', pair, len(df))
@@ -1181,6 +1202,8 @@ def cycle():
         ensure_protection(t)
     observe_positions(mine)
     if not resolved or STATE.get('pending'):
+        return
+    if hour_already_processed(STATE.get('done_for')):
         return
     df = get_candles()
     if len(df) < 200:
@@ -1264,7 +1287,9 @@ def main():
                 PATTERN_ENABLED, 'execution_demo' if EXECUTE_TRADES else 'simulation',
                 ','.join(PATTERN_PAIRS), MAX_TOTAL_RISK_PCT, MAX_OPEN_TRADES)
     logger.info('[LOG_FILES] journal=%s snapshots=%s state=%s', JOURNAL_FILE, SNAPSHOT_FILE, STATE_FILE)
+    logger.info('[SCAN_SCHEDULE] gestion=%ss | décisions H1 à la clôture | historique déjà traité : attente heure suivante', CHECK_SECONDS)
     audit('STARTUP', environment=ENVIRONMENT, execute=EXECUTE_TRADES, pattern_enabled=PATTERN_ENABLED,
+          h1_history_policy='read_until_current_H1_processed_then_wait_next_hour', management_seconds=CHECK_SECONDS,
           libraries={'python':sys.version.split()[0], 'numpy':np.__version__, 'pandas':pd.__version__},
           pairs=PATTERN_PAIRS, risk_pct=RISK_PCT, total_risk_pct=MAX_TOTAL_RISK_PCT,
           max_positions=MAX_OPEN_TRADES, max_margin_pct=MAX_MARGIN_USAGE_PCT,
