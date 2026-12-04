@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""VWAP mensuel or H1 — v6.5.1 autonome DEMO, diagnostics H4/H1 sur quatre marchés.
-Règles v6.4 conservées ; aucune promesse de rendement. Compte practice uniquement.
+"""VWAP / H4-H1 — v6.6 essai DEMO, sorties par paliers sur nouveaux trades.
+Entrées v6.5.1 conservées. Aucune promesse de rendement. Practice uniquement.
+Nouveaux trades : +1R => stop entrée ; +1.8R => stop +1.5R ; objectif 2R.
+Anciens trades : gestion conservée. R = distance prix exécuté / stop initial.
 SNAPSHOT_FILE : décisions, historique OANDA, prix, ordres et mesures périodiques.
 JOURNAL_FILE : clôtures avec lien vers leur décision. Chemins existants conservés.
 Les excursions sont échantillonnées toutes les 5 min, pas mesurées tick par tick.
@@ -36,7 +38,11 @@ def _env_bool(name, default):
     return default if value is None else value.strip().lower() in ('1', 'true', 'yes', 'oui', 'on')
 
 
-VERSION = 'vwap-v6.5.1-diagnostic-demo'
+VERSION = 'vwap-v6.6-step-demo'
+STEP_POLICY = 'be1_lock1p5_at1p8_tp2'
+FIXED_POLICY = 'fixed_2r'
+EXIT_POLICY = os.getenv('EXIT_POLICY', STEP_POLICY).strip()
+_EXIT_NOTICES = {}
 CODE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 _DECISION_CONTEXT = {}
 _HISTORY_LAST = {}
@@ -363,7 +369,8 @@ def flush_fill_audits():
               entry=info['entry'], units=info['units'], sl0=info['sl0'], tp_sent=info.get('tp_sent'),
               slippage_adverse_price=info.get('slippage'), risk_home=info.get('risk_home'),
               fill_time=info['opened_at'], broker_fill=info.get('broker_fill'),
-              decision=info.get('entry_context'))
+              decision=info.get('entry_context'), exit_policy=info.get('exit_policy',FIXED_POLICY),
+              entry_version=info.get('entry_version','legacy'))
         info['fill_audit_pending'] = False
         save_state()
 
@@ -701,6 +708,8 @@ def register_fill(fill, pending):
             'slippage': side * (entry - pending['ask']), 'tp_sent': pending['tp_sent'],
             'tp_rebased': False, 'client_id': pending['client_id']}
     info.update({'candle': pending.get('candle'), 'signal_id': pending.get('signal_id'),
+                 'exit_policy': pending.get('exit_policy', FIXED_POLICY),
+                 'entry_version': pending.get('entry_version', 'legacy'),
                  'entry_context': pending.get('entry_context'), 'fill_audit_pending': True,
                  'broker_fill': {k: fill[k] for k in ('id','orderID','time','reason','price','units','halfSpreadCost') if k in fill}})
     STATE.setdefault('known', {})[tid] = info
@@ -784,6 +793,159 @@ def ensure_protection(t):
         save_state()
 
 
+def exit_notice(tid, info, reason, **details):
+    # Une erreur reste visible sans répéter la même ligne toutes les 30 secondes.
+    key = (tid, reason)
+    if time.monotonic() < _EXIT_NOTICES.get(key, 0):
+        return
+    audit('EXIT_STEP_NOTICE', info.get('pair', PAIR), info.get('strategy','vwap'), info.get('candle'),
+          trade_id=tid, exit_policy=info.get('exit_policy', FIXED_POLICY), reason=reason, **details)
+    logger.warning('[EXIT_STEP_NOTICE] trade=%s raison=%s', tid, reason)
+    _EXIT_NOTICES[key] = time.monotonic()+300
+
+
+def step_quotes(pairs):
+    """Une seule lecture pour tous les paliers ; aucun prix midpoint pour déclencher.
+    Le seuil est observé au bid pour BUY et à l'ask pour SELL, sur prix frais.
+    """
+    result = read(pricing.PricingInfo(accountID=ACCOUNT, params={'instruments':','.join(sorted(pairs))}), retries=0)
+    prices = result['prices']
+    quotes = {}
+    for pair in pairs:
+        matched = [p for p in prices if p.get('instrument') == pair]
+        if len(matched)!=1:
+            continue
+        p = matched[0]
+        try:
+            stamp = pd.Timestamp(p['time'])
+            age = (pd.Timestamp(utcnow())-stamp).total_seconds()
+            bid, ask = number(p['bids'][0]['price']), number(p['asks'][0]['price'])
+            if stamp.tzinfo is not None and -5 <= age <= 60 and 0 < bid <= ask and p.get('tradeable') is True:
+                quotes[pair] = {'bid':bid, 'ask':ask, 'time':stamp.isoformat(), 'age_seconds':age}
+        except (ValueError, KeyError, TypeError, IndexError):
+            continue
+    return quotes
+
+
+def manage_step_stops(mine):
+    """Paliers réels en démo ; uniquement les fills ayant opté pour cette politique.
+    Les déclenchements sont persistés AVANT PUT. Après timeout, le stop retourné
+    par OpenTrades au prochain cycle sert à reconnaître une modification acceptée.
+    Aucun palier ne desserre un stop existant. Aucun ordre MARKET de sortie.
+    """
+    eligible = [t for t in mine if STATE.get('known',{}).get(t['id'],{}).get('exit_policy')==STEP_POLICY]
+    if not eligible:
+        return
+    if ENVIRONMENT != 'practice':
+        raise ValueError('Paliers réservés à practice')
+    try:
+        quotes = step_quotes({STATE['known'][t['id']].get('pair',PAIR) for t in eligible})
+    except Exception as exc:
+        for t in eligible:
+            exit_notice(t['id'],STATE['known'][t['id']],'QUOTES_UNAVAILABLE',error=short_error(exc),details=error_details(exc))
+        return
+    for t in eligible:
+        tid = t['id'];info = STATE['known'][tid]
+        pair, side = info.get('pair',PAIR), info.get('side',1)
+        if t['trailing']:
+            exit_notice(tid,info,'BROKER_TRAILING_PRESENT')
+            continue
+        q = quotes.get(pair)
+        if not q:
+            exit_notice(tid,info,'QUOTE_MISSING_STALE_OR_CLOSED')
+            continue
+        dist = side*(number(info['entry'])-number(info['sl0']))
+        if dist <= 0:
+            raise StateError('Distance R initiale invalide')
+        close_price = q['bid'] if side==1 else q['ask']
+        r = side*(close_price-info['entry'])/dist
+        # Tolérance d'arrondi uniquement pour un seuil exactement atteint.
+        observed = 2 if r >= 1.8-1e-10 else 1 if r >= 1.-1e-10 else 0
+        stage = max(int(info.get('exit_step_requested',0)), observed)
+        if not stage:
+            continue
+        if stage > int(info.get('exit_step_requested',0)):
+            info['exit_step_requested'] = stage
+            info['exit_step_trigger_at'] = utcnow().isoformat()
+            info['exit_step_trigger_r'] = r
+            save_state()
+            audit('EXIT_STEP_TRIGGER',pair,info.get('strategy','vwap'),info.get('candle'),
+                  trade_id=tid,exit_policy=STEP_POLICY,stage=stage,r_price=r,quote=q,initial_r_distance=dist)
+        target_r = 1.5 if stage==2 else 0.
+        target = number(price_text(pair,info['entry']+side*target_r*dist))
+        tol = .51*10**-PAIR_PRECISION[pair]
+        current = number(t['sl']) if t['sl'] is not None else None
+        # Reconnaît aussi un stop manuel plus serré, ou un PUT accepté avant crash.
+        if current is not None and side*(current-target) >= -tol:
+            if stage > int(info.get('exit_step_applied',0)):
+                info['exit_step_applied'] = stage
+                info['exit_step_confirmed_sl'] = current
+                save_state()
+                audit('EXIT_STEP_CONFIRMED',pair,info.get('strategy','vwap'),info.get('candle'),
+                      trade_id=tid,exit_policy=STEP_POLICY,stage=stage,sl=current,source='broker_open_trade')
+            continue
+        if side*(close_price-target) <= tol:
+            exit_notice(tid,info,'TARGET_ALREADY_CROSSED_NO_RETROACTIVE_EXIT',stage=stage,target_sl=target,quote=q)
+            continue
+        if not EXECUTE_TRADES:
+            exit_notice(tid,info,'DRY_RUN_NO_STOP_CHANGE',stage=stage,target_sl=target)
+            continue
+        data = {'stopLoss':{'price':price_text(pair,target),'timeInForce':'GTC'}}
+        audit('EXIT_STEP_INTENT',pair,info.get('strategy','vwap'),info.get('candle'),
+              trade_id=tid,exit_policy=STEP_POLICY,stage=stage,r_price=r,
+              initial_r_distance=dist,previous_sl=current,target_sl=target,target_r=target_r,quote=q)
+        try:
+            # Relire le stop juste avant PUT pour respecter une intervention faite
+            # depuis OpenTrades. Une position déjà clôturée n'est jamais recréée.
+            actual = read(trades.TradeDetails(accountID=ACCOUNT,tradeID=tid),retries=0)['trade']
+            if (str(actual.get('id'))!=tid or actual.get('instrument')!=pair or
+                    actual.get('state')!='OPEN' or number(actual.get('currentUnits',0))*side<=0):
+                exit_notice(tid,info,'TRADE_NOT_OPEN_OR_IDENTITY_CHANGED')
+                continue
+            if actual.get('trailingStopLossOrder'):
+                exit_notice(tid,info,'BROKER_TRAILING_PRESENT')
+                continue
+            live_sl = (actual.get('stopLossOrder') or {}).get('price')
+            if live_sl is not None and side*(number(live_sl)-target)>=-tol:
+                info['exit_step_applied'] = max(stage,int(info.get('exit_step_applied',0)))
+                info['exit_step_confirmed_sl'] = number(live_sl)
+                t['sl'] = live_sl
+                save_state()
+                audit('EXIT_STEP_CONFIRMED',pair,info.get('strategy','vwap'),info.get('candle'),
+                      trade_id=tid,exit_policy=STEP_POLICY,stage=stage,sl=number(live_sl),source='broker_trade_details')
+                continue
+            fresh = step_quotes({pair}).get(pair)
+            if not fresh or side*((fresh['bid'] if side==1 else fresh['ask'])-target)<=tol:
+                exit_notice(tid,info,'FINAL_QUOTE_INVALID_OR_STOP_CROSSED',stage=stage,target_sl=target)
+                continue
+            response = api().request(trades.TradeCRCDO(accountID=ACCOUNT,tradeID=tid,data=data))
+            created = response.get('stopLossOrderTransaction') or {}
+            cancelled = response.get('stopLossOrderCreatedCancelTransaction')
+            rejected = response.get('stopLossOrderRejectTransaction') or response.get('stopLossOrderCancelRejectTransaction')
+            if cancelled or rejected:
+                tx = cancelled or rejected
+                exit_notice(tid,info,'BROKER_REFUSED_STOP_CHANGE',stage=stage,broker_reason=tx.get('rejectReason',tx.get('reason')))
+                continue
+            confirmed = (str(created.get('tradeID'))==tid and created.get('price') is not None and
+                         abs(number(created['price'])-target)<=tol)
+            if not confirmed:
+                exit_notice(tid,info,'RESPONSE_UNCONFIRMED_RECHECK_NEXT_CYCLE',stage=stage,target_sl=target)
+                continue
+            info['exit_step_applied'] = stage
+            info['exit_step_confirmed_sl'] = target
+            save_state()
+            t['sl'] = price_text(pair,target)
+            audit('EXIT_STEP_APPLIED',pair,info.get('strategy','vwap'),info.get('candle'),
+                  trade_id=tid,exit_policy=STEP_POLICY,stage=stage,r_price=r,sl=target,
+                  broker_transaction_id=created.get('id'),stop_filled_immediately=bool(response.get('stopLossOrderFillTransaction')))
+            logger.info('[EXIT_STEP_APPLIED] pair=%s trade=%s palier=%s stop=%s',pair,tid,stage,price_text(pair,target))
+        except StateError:
+            raise
+        except Exception as exc:
+            exit_notice(tid,info,'STOP_CHANGE_UNCONFIRMED_RECHECK_NEXT_CYCLE',stage=stage,
+                        target_sl=target,error=short_error(exc),details=error_details(exc))
+
+
 _JOURNALED = set()
 
 
@@ -836,6 +998,10 @@ def track_closures(mine):
         rec.update({'audit_schema': 1, 'code_sha256': CODE_SHA256,
                     'client_id': info.get('client_id'), 'signal_id': info.get('signal_id'),
                     'signal_candle': info.get('candle'), 'entry_context': info.get('entry_context'),
+                    'exit_policy':info.get('exit_policy',FIXED_POLICY), 'entry_version':info.get('entry_version','legacy'),
+                    'exit_step_requested':info.get('exit_step_requested',0),
+                    'exit_step_applied':info.get('exit_step_applied',0),
+                    'exit_step_confirmed_sl':info.get('exit_step_confirmed_sl'),
                     'duration_minutes': (pd.Timestamp(td['closeTime'])-pd.Timestamp(info['opened_at'])).total_seconds()/60 if info.get('opened_at') else None,
                     'sampled_excursions': info.get('sampled_excursions'), **closing_evidence(td, tid)})
         log_event(JOURNAL_FILE, 'JOURNAL', json_safe(rec))
@@ -881,12 +1047,13 @@ def open_long(sl, ask, candle):
     pending = {**plan, 'client_id': cid, 'since_id': str(response['lastTransactionID']),
                'candle': candle, 'ask': ask, 'sl0': sl, 'tp_sent': tp}
     pending.update({'signal_id': signal_id(pending.get('strategy','vwap'), pending.get('pair',PAIR), candle),
-                    'entry_context': entry_context(pending.get('strategy','vwap'), pending.get('pair',PAIR), candle)})
+                    'entry_context': entry_context(pending.get('strategy','vwap'), pending.get('pair',PAIR), candle),
+                    'exit_policy': EXIT_POLICY, 'entry_version': VERSION})
     audit('ORDER_INTENT', pending.get('pair',PAIR), pending.get('strategy','vwap'), candle,
           client_id=cid, side=pending.get('side',1), entry_quote=pending['ask'],
           sl0=pending['sl0'], tp_sent=pending['tp_sent'], units=pending['units'],
           price_bound=pending['price_bound'], risk_home_max=pending['risk_home_max'],
-          decision=pending.get('entry_context'))
+          decision=pending.get('entry_context'), exit_policy=pending['exit_policy'])
     STATE['pending'] = pending
     save_state()  # impérativement AVANT la requête d'ordre
     data = {'order': {'type': 'MARKET', 'timeInForce': 'FOK', 'instrument': PAIR,
@@ -1058,12 +1225,13 @@ def open_pattern(pair, side, sl, candle):
                'candle': candle, 'tp_sent': tp}
     log_event(SNAPSHOT_FILE, 'PATTERN_SIGNAL', {'version': VERSION, **pending, 'ts': utcnow().isoformat()})
     pending.update({'signal_id': signal_id(pending.get('strategy','vwap'), pending.get('pair',PAIR), candle),
-                    'entry_context': entry_context(pending.get('strategy','vwap'), pending.get('pair',PAIR), candle)})
+                    'entry_context': entry_context(pending.get('strategy','vwap'), pending.get('pair',PAIR), candle),
+                    'exit_policy': EXIT_POLICY, 'entry_version': VERSION})
     audit('ORDER_INTENT', pending.get('pair',PAIR), pending.get('strategy','vwap'), candle,
           client_id=cid, side=pending.get('side',1), entry_quote=pending['ask'],
           sl0=pending['sl0'], tp_sent=pending['tp_sent'], units=pending['units'],
           price_bound=pending['price_bound'], risk_home_max=pending['risk_home_max'],
-          decision=pending.get('entry_context'))
+          decision=pending.get('entry_context'), exit_policy=pending['exit_policy'])
     STATE['pending'] = pending
     save_state()
     order = {'type': 'MARKET', 'timeInForce': 'FOK', 'instrument': pair,
@@ -1200,6 +1368,7 @@ def cycle():
     track_closures(mine)
     for t in mine:
         ensure_protection(t)
+    manage_step_stops(mine)
     observe_positions(mine)
     if not resolved or STATE.get('pending'):
         return
@@ -1244,6 +1413,8 @@ def cycle():
 
 
 def validate_config():
+    if EXIT_POLICY not in (FIXED_POLICY,STEP_POLICY):
+        raise ValueError('EXIT_POLICY invalide')
     if ENVIRONMENT != 'practice':
         raise ValueError('Cette candidate v6 est réservée à OANDA practice')
     if not ACCOUNT or not (os.getenv('OANDA_API_KEY') or os.getenv('OANDA_ACCESS_TOKEN')):
@@ -1286,9 +1457,11 @@ def main():
     logger.info('[PATTERN_CONFIG] enabled=%s mode=%s pairs=%s risque_total_max=%.2f%% max_positions=%s',
                 PATTERN_ENABLED, 'execution_demo' if EXECUTE_TRADES else 'simulation',
                 ','.join(PATTERN_PAIRS), MAX_TOTAL_RISK_PCT, MAX_OPEN_TRADES)
+    logger.info('[EXIT_CONFIG] nouveaux_trades=%s | anciens_trades=politique_conservée | contrôle=%ss',EXIT_POLICY,CHECK_SECONDS)
     logger.info('[LOG_FILES] journal=%s snapshots=%s state=%s', JOURNAL_FILE, SNAPSHOT_FILE, STATE_FILE)
     logger.info('[SCAN_SCHEDULE] gestion=%ss | décisions H1 à la clôture | historique déjà traité : attente heure suivante', CHECK_SECONDS)
     audit('STARTUP', environment=ENVIRONMENT, execute=EXECUTE_TRADES, pattern_enabled=PATTERN_ENABLED,
+          new_trade_exit_policy=EXIT_POLICY, exit_rule={'break_even_trigger_r':1.,'lock_trigger_r':1.8,'lock_stop_r':1.5,'take_profit_r':RR,'r_basis':'actual_fill_to_initial_stop'},
           h1_history_policy='read_until_current_H1_processed_then_wait_next_hour', management_seconds=CHECK_SECONDS,
           libraries={'python':sys.version.split()[0], 'numpy':np.__version__, 'pandas':pd.__version__},
           pairs=PATTERN_PAIRS, risk_pct=RISK_PCT, total_risk_pct=MAX_TOTAL_RISK_PCT,
